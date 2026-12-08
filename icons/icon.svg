@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<defs>
+ <radialGradient id="bg" cx="50%" cy="42%" r="70%"><stop offset="0" stop-color="#1f6fb2"/><stop offset=".55" stop-color="#0c2a4a"/><stop offset="1" stop-color="#050d18"/></radialGradient>
+ <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f3d77a"/><stop offset=".5" stop-color="#c9a227"/><stop offset="1" stop-color="#8a6a10"/></linearGradient>
+ <radialGradient id="eye" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#bfe3ff"/><stop offset=".45" stop-color="#3d8fd6"/><stop offset="1" stop-color="#0c2a4a"/></radialGradient>
+</defs>
+<rect width="512" height="512" fill="url(#bg)"/>
+<g transform="translate(256 256) scale(1.0) translate(-256 -256)">
+ <!-- Tzeentch star -->
+ <g fill="none" stroke="#5aa6ea" stroke-width="7" stroke-linejoin="round" opacity=".55">
+  <path d="M256 40 L290 190 L430 120 L330 236 L472 256 L330 276 L430 392 L290 322 L256 472 L222 322 L82 392 L182 276 L40 256 L182 236 L82 120 L222 190 Z"/>
+ </g>
+ <!-- eagle wings -->
+ <g fill="url(#gold)" stroke="#5a4206" stroke-width="3" stroke-linejoin="round">
+  <path d="M244 214 C210 160 150 132 74 140 C110 152 132 166 146 184 C116 176 92 180 70 192 C110 198 138 210 156 228 C130 226 108 232 92 244 C132 246 170 256 204 280 Z"/>
+  <path d="M268 214 C302 160 362 132 438 140 C402 152 380 166 366 184 C396 176 420 180 442 192 C402 198 374 210 356 228 C382 226 404 232 420 244 C380 246 342 256 308 280 Z"/>
+ </g>
+ <!-- the eye -->
+ <path d="M150 300 C190 246 224 230 256 230 C288 230 322 246 362 300 C322 354 288 370 256 370 C224 370 190 354 150 300 Z" fill="#06121f" stroke="#5aa6ea" stroke-width="8"/>
+ <circle cx="256" cy="300" r="44" fill="url(#eye)"/>
+ <circle cx="256" cy="300" r="15" fill="#04101c"/>
+ <!-- guardian spear -->
+ <g fill="url(#gold)" stroke="#5a4206" stroke-width="3">
+  <path d="M256 36 L274 98 L264 104 L264 470 L248 470 L248 104 L238 98 Z"/>
+  <rect x="226" y="106" width="60" height="12" rx="4"/>
+ </g>
+</g>
+</svg>
