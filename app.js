@@ -282,6 +282,82 @@
     return f && fid !== list.faction ? (f.allies || []).find((a) => a.faction === fid) || null : null;
   }
 
+  // ---------------------------------------------------------------- keywords, leaders, enhancements, stratagems
+  const lc = (s) => String(s || '').toLowerCase();
+  /** A unit's keywords, faction keywords and datasheet name, lower-cased. */
+  function baseKeywords(u) { return new Set([...(u.keywords || []), ...(u.factionKeywords || []), u.name].map(lc)); }
+  /** Who-clauses (built by scraper/rules_text.py): a unit matches when any clause does, i.e. every `all` slot has one of
+   *  its alternatives and no `none` keyword is present. An empty list matches every unit. */
+  function whoMatches(who, kws) {
+    if (!who || !who.length) return true;
+    return who.some((c) => (c.all || []).every((slot) => slot.some((k) => kws.has(lc(k)))) && !(c.none || []).some((k) => kws.has(lc(k))));
+  }
+  /** Who-clauses as text: "ADEPTUS CUSTODES INFANTRY/MOUNTED (not TERMINATOR)". */
+  function whoText(who) {
+    return (who || []).map((c) => (c.all || []).map((s) => s.join('/')).join(' ').toUpperCase() + ((c.none || []).length ? ` (not ${c.none.join('/').toUpperCase()})` : '')).join(' or ');
+  }
+  function listDetachments(D, list) {
+    const f = list && D.f[list.faction];
+    return f ? list.detachments.map((n) => f.detachments.find((d) => d.name === n)).filter(Boolean) : [];
+  }
+  /** Keywords of a unit in a list: its own plus those the list's detachments grant (Null Maiden Vigil: Prosecutor
+   *  Squads have BATTLELINE). */
+  function effectiveKeywords(D, list, u) {
+    const kws = baseKeywords(u);
+    for (const det of listDetachments(D, list)) for (const g of det.grants || []) if (whoMatches(g.who, kws)) kws.add(lc(g.kw));
+    return kws;
+  }
+  function isBattleline(D, list, u) { return !!u && (u.battleline || effectiveKeywords(D, list, u).has('battleline')); }
+  /** Can leader datasheet `lu` lead bodyguard datasheet `bu` in this list: a named datasheet, or a keyword set such as
+   *  the Inquisitor's IMPERIUM BATTLELINE INFANTRY (which follows detachment grants). */
+  function canLead(D, list, lu, bu) {
+    if (!lu || !bu || lu === bu) return false;
+    if ((lu.leads || []).includes(bu.id)) return true;
+    if (!(lu.leadsKw || []).length) return false;
+    const kws = effectiveKeywords(D, list, bu);
+    return lu.leadsKw.some((set) => set.every((k) => kws.has(lc(k))));
+  }
+  /** The entries of `list` the entry `e` can lead. */
+  function leaderTargets(D, list, e) {
+    const u = D.u.get(e.unit);
+    return list.units.filter((x) => x !== e && canLead(D, list, u, D.u.get(x.unit)));
+  }
+  /** Why entry `e` cannot take enhancement `en` ('' when it can). */
+  function enhancementProblem(D, list, e, en) {
+    const u = D.u.get(e.unit);
+    if (!u || !en) return 'unknown';
+    const a = allyRule(D, list, e.faction);
+    if (u.epic) return 'Epic Heroes cannot take enhancements.';
+    if (a && a.noEnhancements) return `${a.rule} units cannot take enhancements.`;
+    if (!en.upgrade && !u.character) return `"${en.name}" needs a Character.`;
+    if ((en.req || []).length && !whoMatches(en.req, effectiveKeywords(D, list, u))) return `"${en.name}" is for ${whoText(en.req)} only.`;
+    return '';
+  }
+  /** Enhancements of the list's chosen detachments that entry `e` can take (each with its detachment name). */
+  function enhancementsFor(D, list, e) {
+    const out = [];
+    for (const det of listDetachments(D, list)) for (const en of det.enhancements) if (!enhancementProblem(D, list, e, en)) out.push(Object.assign({ detachment: det.name }, en));
+    return out;
+  }
+  /** Stratagems a unit can be targeted with: {groups:[{name, strats}], core:[...]}. In a list, the list's chosen
+   *  detachments; without one, every detachment of the unit's faction. */
+  function stratagemsFor(D, list, u) {
+    const kws = effectiveKeywords(D, list, u);
+    const ok = (s) => whoMatches(s.who, kws);
+    const dets = list ? listDetachments(D, list) : (D.f[u.fid] ? D.f[u.fid].detachments : []);
+    // browsing without a list: each detachment is judged with the keywords it would grant (Shadow Legion)
+    const okIn = (d) => {
+      if (list) return ok;
+      const k = new Set(kws);
+      for (const g of d.grants || []) if (whoMatches(g.who, k)) k.add(lc(g.kw));
+      return (s) => whoMatches(s.who, k);
+    };
+    return {
+      groups: dets.map((d) => ({ name: d.name, strats: d.stratagems.filter(okIn(d)) })).filter((g) => g.strats.length),
+      core: ((D.index && D.index.coreStratagems) || []).filter(ok),
+    };
+  }
+
   // ---------------------------------------------------------------- rosters + locks
   function sideOfOwner(owner, faction) {
     if (owner === 'custodes') return 'C';
@@ -397,6 +473,7 @@
       if (a && a.noEnhancements) err(`${nm(e)}: ${a.rule} units cannot take enhancements.`, e.uid);
       if (u && u.epic) err(`${nm(e)}: Epic Heroes cannot take enhancements.`, e.uid);
       else if (u && !en.upgrade && !u.character) err(`${nm(e)}: "${en.name}" needs a Character.`, e.uid);
+      else if (u && (en.req || []).length && !whoMatches(en.req, effectiveKeywords(D, list, u))) err(`${nm(e)}: "${en.name}" is for ${whoText(en.req)} only.`, e.uid);
     }
     for (const [n, c] of Object.entries(enhSeen)) {
       const en = findEnhancement(D, list, n);
@@ -413,7 +490,7 @@
     for (const [id, c] of Object.entries(copies)) {
       const u = D.u.get(id);
       if (!u) { err('Unknown unit ' + id); continue; }
-      const lim = u.epic ? 1 : size.unitLimit * (u.battleline || u.dedicatedTransport ? 2 : 1);
+      const lim = u.epic ? 1 : size.unitLimit * (isBattleline(D, list, u) || u.dedicatedTransport ? 2 : 1);
       if (c > lim) err(`${u.name}: ${c} copies, the limit is ${lim}${u.epic ? ' (Epic Hero)' : ''}.`);
       if (u.legends) warn(`${u.name} is a Legends datasheet.`);
     }
@@ -470,7 +547,7 @@
       if (a.note && /BATTLELINE/.test(a.note)) {
         for (const god of ['Khorne', 'Nurgle', 'Slaanesh']) {
           const g = es.filter((e) => hasKw(U(e), god));
-          const bl = g.filter((e) => U(e).battleline).length;
+          const bl = g.filter((e) => isBattleline(D, list, U(e))).length;
           if (g.length - bl > bl) err(`${name}: ${god} non-Battleline units (${g.length - bl}) outnumber ${god} Battleline units (${bl}).`);
         }
       }
@@ -500,7 +577,7 @@
       const u = U(e);
       const bg = list.units.find((x) => x.uid === e.leader);
       if (!bg) { err(`${nm(e)} is attached to a unit no longer in the list.`, e.uid); continue; }
-      if (!u.leads || !u.leads.includes(bg.unit)) err(`${u.name} cannot lead ${nm(bg)}.`, e.uid);
+      if (!canLead(D, list, u, U(bg))) err(`${u.name} cannot lead ${nm(bg)}.`, e.uid);
       leadCount[bg.uid] = (leadCount[bg.uid] || 0) + 1;
       if (bg.reserve !== e.reserve) warn(`${u.name} and ${nm(bg)} are attached but one is in reserve.`, e.uid);
     }
@@ -631,63 +708,82 @@
     return { w: out, changed: ch };
   }
 
+  /** Does a buff / enhancement weapon class ('all' | 'melee' | 'ranged' | 'psychic') cover weapon w? */
+  const classCovers = (cls, w) => !cls || cls === 'all' || cls === wClass(w) || (cls === 'psychic' && kwHas(kwList(w.Keywords), 'Psychic'));
+  const rollNum = (v) => { const m = /^(\d)\+/.exec(String(v || '')); return m ? +m[1] : null; };
+
   /**
-   * Apply an RU's buffs and crafted weapon to a unit's profiles and weapons.
-   * caps: {M:4,T:2,W:3,A:2,OC:2,Sv:"2+",inv:"4+"} (increments for numbers, best value for saves).
-   * Returns {profiles:[{name, stats, changed}], weapons:[{w, count, changed, crafted}], rules:[], abilities:[], notes:[]}.
+   * Apply an RU's buffs, its crafted weapon and the entry's enhancement to a unit's profiles and weapons.
+   * caps: {M:4,T:2,W:3,A:2,OC:2,Sv:"2+",inv:"4+"} (increments for numbers, best value for saves); they limit the
+   * campaign buffs only, not the enhancement. enhEffects: the enhancement's `effects` (scraper/rules_text.py).
+   * Returns {profiles:[{name, stats, changed}], weapons:[{w, count, changed, crafted, enh}], rules:[], abilities:[],
+   * defs:[], notes:[]}.
    */
-  function applyBuffs(unit, weapons, buffs, crafted, caps) {
+  function applyBuffs(unit, weapons, buffs, crafted, caps, enhEffects) {
     caps = caps || {};
-    const inc = {};     // stat -> total increment (profile stats)
-    const winc = {};    // `${stat}|${class}` -> increment
+    const inc = {};     // stat -> total increment (profile stats), campaign buffs (capped)
+    const winc = {};    // `${stat}|${class}` -> increment, campaign buffs
+    const einc = {};    // enhancement increments (uncapped)
+    const ewinc = {};
+    const sets = {};    // enhancement: stat -> value ("W" -> "5", "Sv" -> "2+")
     const kwAdd = [];   // {kw, weapon}
     const rules = [];
     const abilities = [];
+    const defs = [];
     const notes = [];
-    for (const b of buffs || []) {
-      for (const e of b.effect || []) {
-        if (e.stat && STAT_PROFILE.includes(e.stat)) inc[e.stat] = (inc[e.stat] || 0) + e.d;
-        else if (e.stat) {
-          const cls = e.weapon || 'all';
-          winc[e.stat + '|' + cls] = (winc[e.stat + '|' + cls] || 0) + e.d;
-        } else if (e.kw) kwAdd.push({ kw: e.kw, weapon: e.weapon || 'all' });
-        else if (e.rule) rules.push(e.rule);
-        else if (e.text) abilities.push({ name: b.name, text: e.text });
-      }
-    }
+    const extraW = [];
+    const take = (e, name, pi, wi) => {
+      if (e.stat && STAT_PROFILE.includes(e.stat)) pi[e.stat] = (pi[e.stat] || 0) + e.d;
+      else if (e.stat) { const k = e.stat + '|' + (e.weapon || 'all'); wi[k] = (wi[k] || 0) + e.d; }
+      else if (e.kw) kwAdd.push({ kw: e.kw, weapon: e.weapon || 'all' });
+      else if (e.rule) { if (!rules.includes(e.rule)) rules.push(e.rule); }
+      else if (e.text) abilities.push({ name, text: e.text });
+      else if (e.set) sets[e.set] = e.v;
+      else if (e.addWeapon) extraW.push({ w: Object.assign({}, e.addWeapon), count: 1, enh: true });
+      else if (e.def) defs.push(Object.assign({ src: name }, e.def));
+    };
+    for (const b of buffs || []) for (const e of b.effect || []) take(e, b.name, inc, winc);
+    for (const e of enhEffects || []) take(e, 'Enhancement', einc, ewinc);
     // numeric caps on increments
     for (const k of ['M', 'T', 'W', 'OC']) if (caps[k] != null && inc[k] > caps[k]) { notes.push(`${k} capped at +${caps[k]}`); inc[k] = caps[k]; }
     const profiles = (unit.profiles || []).map((p) => {
       const stats = Object.assign({}, p);
       delete stats.name;
       const changed = {};
+      for (const [k, v] of Object.entries(sets)) {
+        if (!STAT_PROFILE.includes(k)) continue;
+        if ((k === 'Sv' || k === 'inv') && stats[k] && rollNum(stats[k]) != null && rollNum(stats[k]) <= rollNum(v)) continue;
+        if (stats[k] !== v) { stats[k] = v; changed[k] = true; }
+      }
       for (const k of STAT_PROFILE) {
-        const d = inc[k];
-        if (!d) continue;
-        if (k === 'Sv' || k === 'inv' || k === 'Ld') {
-          if (k === 'inv' && !stats.inv) { notes.push('No invulnerable save to improve'); continue; }
-          const [v, capped] = improveRoll(stats[k], d, k === 'Ld' ? '2+' : caps[k]);
-          if (v !== stats[k]) { stats[k] = v; changed[k] = true; }
-          if (capped) {
-            notes.push(`${k === 'inv' ? 'Invulnerable save' : k} capped at ${k === 'Ld' ? '2+' : caps[k]}`);
-            // Auric Aegis: "if it is already 4+ or better, it gains Feel No Pain 6+ instead"
-            if (k === 'inv') for (const b of buffs || []) {
-              const m = /(Feel No Pain \d\+) instead/i.exec(b.text || '');
-              if (m && (b.effect || []).some((e) => e.stat === 'inv') && !rules.includes(m[1])) rules.push(m[1]);
+        for (const [d, capped0] of [[inc[k], true], [einc[k], false]]) {
+          if (!d) continue;
+          if (k === 'Sv' || k === 'inv' || k === 'Ld') {
+            if (k === 'inv' && !stats.inv) { notes.push('No invulnerable save to improve'); continue; }
+            const [v, capped] = improveRoll(stats[k], d, k === 'Ld' ? '2+' : capped0 ? caps[k] : '2+');
+            if (v !== stats[k]) { stats[k] = v; changed[k] = true; }
+            if (capped && capped0) {
+              notes.push(`${k === 'inv' ? 'Invulnerable save' : k} capped at ${k === 'Ld' ? '2+' : caps[k]}`);
+              // Auric Aegis: "if it is already 4+ or better, it gains Feel No Pain 6+ instead"
+              if (k === 'inv') for (const b of buffs || []) {
+                const m = /(Feel No Pain \d\+) instead/i.exec(b.text || '');
+                if (m && (b.effect || []).some((e) => e.stat === 'inv') && !rules.includes(m[1])) rules.push(m[1]);
+              }
             }
-          }
-        } else { stats[k] = addTo(stats[k], d); changed[k] = true; }
+          } else { stats[k] = addTo(stats[k], d); changed[k] = true; }
+        }
       }
       return { name: p.name, stats, changed };
     });
-    const wout = (weapons || []).map(({ w, count }) => {
+    const sumFor = (map, st, w) => Object.entries(map).reduce((a, [k, d]) => { const [s0, c] = k.split('|'); return s0 === st && classCovers(c, w) ? a + d : a; }, 0);
+    const wout = (weapons || []).concat(extraW).map(({ w, count, enh }) => {
       let cur = Object.assign({}, w);
-      const changed = {};
-      const cls = wClass(w);
+      const changed = enh ? { A: true, S: true, AP: true, D: true, BS: true, WS: true, Keywords: true } : {};
       for (const st of ['A', 'S', 'AP', 'D', 'BS', 'WS']) {
-        let d = (winc[st + '|all'] || 0) + (winc[st + '|' + cls] || 0);
-        if (!d) continue;
+        let d = sumFor(winc, st, w);
         if (st === 'A' && caps.A != null && d > caps.A) { d = caps.A; if (!notes.includes('A capped at +' + caps.A)) notes.push('A capped at +' + caps.A); }
+        d += sumFor(ewinc, st, w);
+        if (!d) continue;
         if (st === 'BS' || st === 'WS') {
           if (!cur[st] || cur[st] === 'N/A') continue;
           const [v] = improveRoll(cur[st], d, '2+');
@@ -696,16 +792,87 @@
         else { cur[st] = addTo(cur[st], d); changed[st] = true; }
       }
       const kws = kwList(cur.Keywords);
-      for (const k of kwAdd) if (k.weapon === 'all' || k.weapon === cls) if (!kwHas(kws, k.kw)) { kws.push(k.kw); changed.Keywords = true; }
+      for (const k of kwAdd) if (classCovers(k.weapon, w)) if (!kwHas(kws, k.kw)) { kws.push(k.kw); changed.Keywords = true; }
       cur.Keywords = kws.length ? kws.join(', ') : '-';
       let isCrafted = false;
       if (crafted && crafted.weapon === w.name && (!crafted.type || crafted.type === w.type)) {
         const r = craftedWeapon(cur, crafted.mods || {});
         cur = r.w; Object.assign(changed, r.changed); isCrafted = true;
       }
-      return { w: cur, count, changed, crafted: isCrafted };
+      return { w: cur, count, changed, crafted: isCrafted, enh: !!enh };
     });
-    return { profiles, weapons: wout, rules, abilities, notes: [...new Set(notes)] };
+    return { profiles, weapons: wout, rules, abilities, defs, notes: [...new Set(notes)] };
+  }
+
+  /** The enhancement an entry carries in its list (with `detachment`), or null. */
+  function entryEnhancement(D, list, e) { return list && e && e.enh ? findEnhancement(D, list, e.enh) : null; }
+
+  /** The attached unit an entry belongs to: [leaders..., bodyguard], or just [e]. */
+  function attachedGroup(list, e) {
+    if (!list || !e) return [e];
+    const bg = e.leader ? list.units.find((x) => x.uid === e.leader) : e;
+    if (!bg) return [e];
+    const leaders = list.units.filter((x) => x.leader === bg.uid);
+    return leaders.length ? leaders.concat([bg]) : [e];
+  }
+
+  /**
+   * Movement and defensive profile of a list entry for play mode: profiles after buffs and enhancement, the best
+   * invulnerable save (its own, an enhancement's, or one its leader gives the attached unit), Feel No Pain (general,
+   * vs mortal wounds, vs psychic attacks) and the other defensive tags (-1 D, -1 to hit, -1 to wound if S > T,
+   * Stealth). A general FNP that is as good or better hides the conditional ones ("5+++ overrides 5*").
+   * Returns {profiles:[{name, M, T, W, Sv, inv, changed}], fnp, fnpMortal, fnpPsychic, tags:[{t, src}]}.
+   */
+  function defence(D, list, e, ru, caps) {
+    const u = D.u.get(e.unit);
+    if (!u) return { profiles: [], fnp: null, fnpMortal: null, fnpPsychic: null, tags: [] };
+    const en = entryEnhancement(D, list, e);
+    const A = applyBuffs(u, [], ru ? ru.buffs : [], null, caps, en ? en.effects : null);
+    // abilities a detachment rule hands out (Shadow Legion's Gloam Rot...) count only with that detachment chosen
+    const dets = new Set(listDetachments(D, list).map((d) => d.name));
+    const ds = (u.defence || []).filter((d) => !d.det || dets.has(d.det)).concat(A.defs);
+    for (const r of A.rules) {
+      const m = /^Feel No Pain (\d)\+$/.exec(r);
+      if (m) ds.push({ k: 'fnp', v: +m[1], src: 'buff' });
+      if (r === 'Stealth') ds.push({ k: 'stealth', src: 'buff' });
+    }
+    for (const x of attachedGroup(list, e)) {
+      if (!x || x.destroyed || !x.leader) continue;
+      const lu = D.u.get(x.unit);
+      for (const g of (lu && lu.leadGrants) || []) ds.push(Object.assign({ lead: lu.name }, g));
+    }
+    const best = (k) => ds.filter((d) => d.k === k && d.v).reduce((a, d) => (a == null || d.v < a ? d.v : a), null);
+    let fnp = best('fnp'), fnpMortal = best('fnpMortal'), fnpPsychic = best('fnpPsychic');
+    if (fnp != null && fnpMortal != null && fnp <= fnpMortal) fnpMortal = null;
+    if (fnp != null && fnpPsychic != null && fnp <= fnpPsychic) fnpPsychic = null;
+    const grantInv = best('inv');
+    const profiles = A.profiles.map((p) => {
+      const out = { name: p.name, M: p.stats.M, T: p.stats.T, W: p.stats.W, Sv: p.stats.Sv, inv: p.stats.inv || '', changed: Object.assign({}, p.changed) };
+      if (grantInv != null && (rollNum(out.inv) == null || grantInv < rollNum(out.inv))) { out.inv = grantInv + '+'; out.changed.inv = true; }
+      return out;
+    });
+    const tags = [];
+    const tag = (t, src) => { if (!tags.some((x) => x.t === t)) tags.push({ t, src }); };
+    for (const d of ds) {
+      const only = d.only ? ' ' + d.only : '';
+      if (d.k === 'dmg') tag('-1D' + only, d.src);
+      else if (d.k === 'halfD') tag('½D', d.src);
+      else if (d.k === 'woundSgtT') tag('-1W if S>T', d.src);
+      else if (d.k === 'hit') tag('-1 hit' + only, d.src);
+      else if (d.k === 'stealth') tag('Stealth', d.src);
+      else if (d.k === 'range') tag(`shot only ≤${d.v}"`, d.src);
+    }
+    return { profiles, fnp, fnpMortal, fnpPsychic, tags };
+  }
+  /** The save chips of a defence profile: ["2+", "4++", "5+++", "5*", "3+++ vs psychic"]. */
+  function saveChips(d, p) {
+    const out = [];
+    if (p && p.Sv) out.push(p.Sv);
+    if (p && rollNum(p.inv) != null) out.push(rollNum(p.inv) + '++');
+    if (d.fnp != null) out.push(d.fnp + '+++');
+    if (d.fnpMortal != null) out.push(d.fnpMortal + '*');
+    if (d.fnpPsychic != null) out.push(d.fnpPsychic + '+++ vs psychic');
+    return out;
   }
 
   // ---------------------------------------------------------------- campaign flow
@@ -1006,6 +1173,8 @@
     SCHEMA, OWNERS, SIDE_OF_FACTION, d6, makeData, battleSize, copyGroup, unitSizes, unitPts, variants, variantMax, modelsSize,
     defaultModels, setModelCount, optKey, baseOption, defaultOpts, repairOpts, selectedOptions, unitWeapons, optionPts, uid, newEntry, resizeEntry,
     findEnhancement, isAllied, entryPoints, nextCopyCost, listPoints, hasKw, sources, allyRule, sideOfOwner, ownersOfSide, isLockedRU, nameKey, locks,
+    whoMatches, whoText, listDetachments, effectiveKeywords, isBattleline, canLead, leaderTargets, enhancementProblem, enhancementsFor, stratagemsFor,
+    entryEnhancement, attachedGroup, defence, saveChips,
     activeList, epicsFielded, memorial, enhancementUse, armyKeywords, checkList, tableType, tableFileForSide, isDuplicate, rollTable, addTo, improveRoll, improveAP, kwList, craftCost, overloadRoll,
     craftedWeapon, applyBuffs, currentGame, isOver, missionFor, possibleMissions, interludeFor, epilogueFor, branch, ally2Faction,
     missionPoints, lottery, rowFor, tally, fateStep, listText, emptyState, migrate, validState, repairState, newRU, toB64url, fromB64url,
@@ -1017,7 +1186,9 @@
 'use strict';
 const STORE = 'tsb.v1';
 const UI_STORE = 'tsb.ui';
-const BUILD = '975760465baf';
+const BUILD = '78d26513099d';
+/** The release number shown in the header and About (bump it with each deployed release). */
+const APP_VERSION = '1.1';
 const $app = document.getElementById('app');
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1391,7 +1562,7 @@ function liveRUs(side) {
   for (const o of Core.OWNERS) for (const ru of S.rosters[o].units) if (ru.status !== 'dead' && !(g3 && ru.ally) && Core.sideOfOwner(o, ru.faction) === side) out.push({ ru, owner: o });
   return out;
 }
-function buffState(k) { return (T.buff = T.buff || {})[k] = (T.buff || {})[k] || { side: 'T', type: 'infantry', ru: '', rolls: [], pending: false, done: false, kill: null }; }
+function buffState(k) { return (T.buff = T.buff || {})[k] = (T.buff || {})[k] || { side: 'T', type: 'infantry', ru: '', rolls: [], pending: false, done: false, kill: null, manual: false, byHand: false }; }
 /** The list entry a pending "destroyed an enemy" belongs to (play mode), or null. */
 function pendingKill(b) {
   if (!b.kill) return null;
@@ -1422,7 +1593,7 @@ function buffRoller(k) {
   const pkName = pk ? (pk.e.ru && findRU(pk.e.ru) ? findRU(pk.e.ru).ru.name : unitName(pk.e.unit)) : '';
   let h = fixed ? `<div class="rucard"><b class="disp">“${esc(ru ? ru.name : pkName)}”</b> · ${esc(unitName(ru ? ru.unit : pk.e.unit))} · ${esc(tb.name)}</div>` : `<div class="row wrap">${seg('buff-side', [['T', 'Blessings (Thousand Sons)'], ['C', 'Honours (Imperium)']], b.side, ` data-k="${attr(k)}"`)}</div>
     <label class="fld"><span>Roster unit</span><select data-inp="buff-ru" data-k="${attr(k)}"><option value="">— none: pick a table —</option>${rus.map(({ ru: r, owner }) => `<option value="${attr(r.id)}" ${r.id === b.ru ? 'selected' : ''}>${esc(r.name)} · ${esc(unitName(r.unit))}${owner === 'ally2' ? ' (ally)' : ''}</option>`).join('')}</select></label>`;
-  if (pk) h += `<div class="note">The kill is counted when you roll (or tap <b>Count the kill only</b>). Closing this dialog changes nothing.</div>`;
+  if (pk) h += `<div class="note">The kill is counted when you roll or pick a result. Closing this dialog changes nothing.</div>`;
   if (!fixed) h += `<div class="chips">${types.map((t) => `<button class="chip ${t === b.type ? 'on' : ''}" data-act="buff-type" data-k="${attr(k)}" data-v="${attr(t)}">${esc(t === 'epic' ? 'Epic Hero' : t[0].toUpperCase() + t.slice(1))}</button>`).join('')}</div>`;
   else if (ru) h += `<div class="small muted">Table: <b>${esc(b.type === 'epic' ? 'Epic Hero' : b.type)}</b> · ${esc(plural(ru.kills, 'kill'))} · ${ru.buffs.length ? ru.buffs.map((x) => esc(x.name)).join(', ') : 'no buffs yet'}</div>`;
   else h += `<div class="small muted">Table: <b>${esc(b.type === 'epic' ? 'Epic Hero' : b.type)}</b></div>`;
@@ -1430,22 +1601,28 @@ function buffRoller(k) {
   if (b.rolls.length) {
     const last = b.rolls[b.rolls.length - 1];
     h += `<div class="rollres">${b.rolls.map((x, i) => die(x.roll, i < b.rolls.length - 1 ? 'old' : '')).join('')}<div class="grow"><b class="disp">${esc(last.entry.name)}</b><div class="small">${esc(last.entry.text)}</div></div></div>`;
-    if (b.pending) h += `<div class="note warn">${esc(ru.name)} already has <b>${esc(last.entry.name)}</b>. It may re-roll once; if the re-roll is a duplicate too, it stacks (up to the caps).</div><div class="row"><button class="btn gold grow" data-act="buff-reroll" data-k="${attr(k)}">Re-roll once</button><button class="btn grow" data-act="buff-keep" data-k="${attr(k)}">Keep (stacks)</button></div>`;
+    if (b.pending && !b.manual) h += `<div class="note warn">${esc(ru.name)} already has <b>${esc(last.entry.name)}</b>. It may re-roll once; if the re-roll is a duplicate too, it stacks (up to the caps).</div><div class="row"><button class="btn gold grow" data-act="buff-reroll" data-k="${attr(k)}">${b.byHand ? 'Re-roll once (by hand)' : 'Re-roll once'}</button><button class="btn grow" data-act="buff-keep" data-k="${attr(k)}">Keep (stacks)</button></div>`;
     else if (b.done && ru) {
       const caps = Core.applyBuffs(D.u.get(ru.unit), Core.unitWeapons(D.u.get(ru.unit), null), ru.buffs, null, tb.rules.caps).notes.filter((n) => /capped/.test(n));
       h += `<div class="note ok">Added to <b>${esc(ru.name)}</b>.${caps.length ? ' ' + esc(caps.join('; ')) + ': anything over the cap is lost.' : ''} <button class="link" data-act="buff-undo" data-k="${attr(k)}">Undo</button></div>`;
     }
   }
-  if (!(fixed && b.done)) h += `<button class="btn gold wide" data-act="buff-roll" data-k="${attr(k)}" ${b.pending ? 'disabled' : ''}>${ICON.dice} Roll D6${ru || pk ? ' for ' + esc(ru ? ru.name : pkName) : ''}</button>`;
-  if (pk) h += `<button class="btn wide" data-act="buff-killonly" data-k="${attr(k)}">Count the kill only (no roll)</button>`;
+  if (b.manual) {
+    // a physical die: the player taps the result
+    h += `<div class="note">${b.pending ? 'Re-roll the die' : 'Roll a D6'} and tap the result.</div><div class="dicepick">${[1, 2, 3, 4, 5, 6].map((n) => `<button class="dpick" data-act="buff-pick" data-k="${attr(k)}" data-v="${n}" aria-label="Rolled ${n}">${die(n)}</button>`).join('')}</div>
+      ${b.pending ? `<button class="btn wide" data-act="buff-keep" data-k="${attr(k)}">Keep (stacks)</button>` : `<button class="btn ghost wide" data-act="buff-manual" data-k="${attr(k)}" data-v="0">Cancel</button>`}`;
+  } else if (!(fixed && b.done)) {
+    h += `<button class="btn gold wide" data-act="buff-roll" data-k="${attr(k)}" ${b.pending ? 'disabled' : ''}>${ICON.dice} Roll D6${ru || pk ? ' for ' + esc(ru ? ru.name : pkName) : ''}</button>`;
+    if (!b.pending) h += `<button class="btn wide" data-act="buff-manual" data-k="${attr(k)}" data-v="1">✋ Manual roll (I rolled a die)</button>`;
+  }
   return h;
 }
 HELPER_VIEW.buff = () => buffRoller('mech');
-ACT['buff-side'] = (el) => { const b = buffState(el.dataset.k); b.side = el.dataset.v; b.ru = ''; b.rolls = []; b.pending = b.done = false; if (!tablesFor(b.side).tables[b.type]) b.type = 'infantry'; render(); };
-ACT['buff-type'] = (el) => { const b = buffState(el.dataset.k); b.type = el.dataset.v; b.rolls = []; b.done = b.pending = false; render(); };
+ACT['buff-side'] = (el) => { const b = buffState(el.dataset.k); b.side = el.dataset.v; b.ru = ''; b.rolls = []; b.pending = b.done = b.manual = false; if (!tablesFor(b.side).tables[b.type]) b.type = 'infantry'; render(); };
+ACT['buff-type'] = (el) => { const b = buffState(el.dataset.k); b.type = el.dataset.v; b.rolls = []; b.done = b.pending = b.manual = false; render(); };
 function buffSetRU(k, id) {
   const b = buffState(k);
-  b.ru = id; b.rolls = []; b.done = b.pending = false; b.kill = null; b.game = null;
+  b.ru = id; b.rolls = []; b.done = b.pending = b.manual = b.byHand = false; b.kill = null; b.game = null;
   const rec = id && findRU(id);
   if (rec) { b.side = sideOfRU(rec.owner, rec.ru); b.type = Core.tableType(D.u.get(rec.ru.unit), rec.ru.faction); }
 }
@@ -1459,31 +1636,44 @@ function buffFinal(b, x) {
   log(`${rec.ru.name} gains ${b.side === 'C' ? 'the honour' : 'the blessing'} ${x.entry.name} (${tb.name}, ${b.type} ${x.roll})`);
   save();
 }
+/** Apply a result (rolled here or on a physical die): the first result of a kill, or the one re-roll of a duplicate. */
+function buffResult(b, x) {
+  const rec = b.ru && findRU(b.ru);
+  if (b.pending) { b.rolls.push(x); buffFinal(b, x); return; }
+  b.rolls = [x]; b.done = false;
+  if (x.duplicate && rec) b.pending = true; else buffFinal(b, x);
+}
 ACT['buff-roll'] = (el) => {
   const b = buffState(el.dataset.k);
   if (b.kill) commitKill(b);
   const rec = b.ru && findRU(b.ru);
-  const rows = tablesFor(b.side).tables[b.type];
-  const x = Core.rollTable(rows, rec ? rec.ru.buffs : []);
-  b.rolls = [x]; b.done = false;
-  if (x.duplicate && rec) b.pending = true; else buffFinal(b, x);
+  b.byHand = false;
+  buffResult(b, Core.rollTable(tablesFor(b.side).tables[b.type], rec ? rec.ru.buffs : []));
   render();
 };
 ACT['buff-reroll'] = (el) => {
   const b = buffState(el.dataset.k);
+  if (b.byHand) { b.manual = true; render(); return; }   // re-roll the physical die too
   const rec = b.ru && findRU(b.ru);
-  const x = Core.rollTable(tablesFor(b.side).tables[b.type], rec ? rec.ru.buffs : []);
-  b.rolls.push(x);
-  buffFinal(b, x);
+  buffResult(b, Core.rollTable(tablesFor(b.side).tables[b.type], rec ? rec.ru.buffs : []));
   render();
 };
-ACT['buff-killonly'] = (el) => {
+/** Manual roll on / off: the dice row replaces the Roll button. */
+ACT['buff-manual'] = (el) => { const b = buffState(el.dataset.k); b.manual = el.dataset.v === '1'; render(); };
+/** The player tapped the result of a physical die. */
+ACT['buff-pick'] = (el) => {
   const b = buffState(el.dataset.k);
-  const ru = commitKill(b);
-  closeDlg(); save();
-  if (ru) toast(`${ru.name}: kill counted (${plural(ru.kills, 'kill')})`);
+  const n = +el.dataset.v;
+  if (!(n >= 1 && n <= 6)) return;
+  if (!b.pending && b.kill) commitKill(b);
+  const rec = b.ru && findRU(b.ru);
+  const rows = tablesFor(b.side).tables[b.type];
+  const entry = rows.find((r) => r.roll === n) || rows[n - 1];
+  b.manual = false; b.byHand = true;
+  buffResult(b, { roll: n, entry, duplicate: Core.isDuplicate(rec ? rec.ru.buffs : [], entry) });
+  render();
 };
-ACT['buff-keep'] = (el) => { const b = buffState(el.dataset.k); buffFinal(b, b.rolls[0]); render(); };
+ACT['buff-keep'] = (el) => { const b = buffState(el.dataset.k); b.manual = false; buffFinal(b, b.rolls[0]); render(); };
 ACT['buff-undo'] = (el) => {
   const b = buffState(el.dataset.k);
   const rec = b.ru && findRU(b.ru);
@@ -2133,7 +2323,7 @@ DLG.detinfo = (d) => {
     body: `<div class="tags"><span class="tag">${det.dp} DP</span><span class="tag">${esc(det.fd || '')}</span></div>
       ${det.rule ? `<h3 class="disp">${esc(det.rule.name)}</h3><div class="rtext">${det.rule.text}</div>` : ''}
       ${sect('Enhancements')}${det.enhancements.map((e) => `<div class="ent"><div class="row"><b class="disp grow">${esc(e.name)}</b>${e.upgrade ? '<span class="tag blue">Upgrade</span>' : ''}<span class="pts">${e.pts}</span></div><div class="rtext small">${e.text}</div></div>`).join('')}
-      ${sect('Stratagems')}${det.stratagems.map((s) => `<details class="strat"><summary><b class="disp">${esc(s.name)}</b> <span class="tag">${s.cp}CP</span> <span class="small muted">${esc(s.type || '')}</span></summary><div class="small rtext">${s.when ? `<p><b>When:</b> ${s.when}</p>` : ''}${s.target ? `<p><b>Target:</b> ${s.target}</p>` : ''}${s.effect ? `<p><b>Effect:</b> ${s.effect}</p>` : ''}${s.restrictions ? `<p><b>Restrictions:</b> ${s.restrictions}</p>` : ''}</div></details>`).join('')}`,
+      ${sect('Stratagems')}${det.stratagems.map(stratHtml).join('')}`,
     foot: `${d.back ? `<button class="btn" data-act="dlg-back">Back</button>` : ''}<button class="btn gold" data-act="close-dlg">Close</button>`,
   };
 };
@@ -2187,7 +2377,7 @@ ACT['add-unit'] = (el) => {
   save(); render();
   toast(`${u.name} added`, 1400);
 };
-ACT['sheet-unit'] = (el) => openDlg('sheet', { unit: el.dataset.id });
+ACT['sheet-unit'] = (el) => openDlg('sheet', { unit: el.dataset.id, add: true });
 
 // ------------------------------------------------------------------ unit editor
 ACT['unit-edit'] = (el) => {
@@ -2243,22 +2433,25 @@ DLG.unit = (d) => {
   }
   if (wg) h += `<div class="sub">Wargear</div><div class="small muted">A choice applies to every model of that kind.</div>${wg}`;
 
-  // enhancement
-  const enhs = [];
-  for (const dn of list.detachments) { const det = D.f[list.faction].detachments.find((x) => x.name === dn); if (det) for (const en of det.enhancements) enhs.push(en); }
+  // enhancement: every one this unit may take, with what it does
   const canEnh = !u.epic && !(ally && ally.noEnhancements);
-  const allowed = enhs.filter((en) => en.upgrade || u.character);
-  h += `<div class="sub">Enhancement</div>` + (canEnh ? (allowed.length ? `<select data-inp="u-enh"><option value="">— none —</option>${allowed.map((en) => `<option value="${attr(en.name)}" ${en.name === e.enh ? 'selected' : ''}>${esc(en.name)} (${esc(en.pts)})${en.upgrade ? ' · Upgrade' : ''}${en.onePerArmy ? ' · one per army' : ''}</option>`).join('')}</select>` : '<div class="small muted">No enhancement from the chosen detachments fits this unit.</div>')
+  const allowed = Core.enhancementsFor(D, list, e);
+  const cur = e.enh && !allowed.some((en) => en.name === e.enh) ? Core.findEnhancement(D, list, e.enh) : null;   // taken but no longer allowed
+  const enhCard = (en, bad) => `<button class="opt enhopt ${en.name === e.enh ? 'on' : ''} ${bad ? 'bad' : ''}" data-act="u-enh" data-v="${attr(en.name)}" aria-pressed="${en.name === e.enh ? 'true' : 'false'}">
+      <span class="grow"><span class="row"><b class="disp grow">${en.name === e.enh ? '✓ ' : ''}${esc(en.name)}</b>${en.upgrade ? '<span class="tag blue">Upgrade</span>' : ''}${en.onePerArmy ? '<span class="tag">one per army</span>' : ''}<span class="pts">${esc(en.pts)}</span></span>
+      <span class="small rtext">${en.text}</span>${list.detachments.length > 1 ? `<span class="small muted">${esc(en.detachment)}</span>` : ''}${bad ? `<span class="small bad">${esc(bad)}</span>` : ''}</span></button>`;
+  h += `<div class="sub">Enhancement</div>` + (canEnh ? (allowed.length || cur ? `<div class="col enhs"><button class="opt ${e.enh ? '' : 'on'}" data-act="u-enh" data-v=""><span class="grow">${e.enh ? '' : '✓ '}— none —</span></button>${cur ? enhCard(cur, Core.enhancementProblem(D, list, e, cur)) : ''}${allowed.map((en) => enhCard(en)).join('')}</div>` : '<div class="small muted">No enhancement from the chosen detachments fits this unit.</div>')
     : `<div class="small muted">${u.epic ? 'Epic Heroes cannot take enhancements.' : 'This ally cannot take enhancements.'}</div>`);
   // warlord, reserve
   h += `<div class="sub">Role in the battle</div><div class="row wrap">
     <button class="chip ${e.warlord ? 'on' : ''}" data-act="u-warlord">${e.warlord ? '✓ ' : ''}Warlord</button>
     ${seg('u-reserve', [['0', 'Starts on table'], ['1', 'Starts in reserve']], e.reserve ? '1' : '0')}</div>`;
   // leader
-  if ((u.leads || []).length) {
-    const bgs = list.units.filter((x) => x !== e && u.leads.includes(x.unit));
-    h += `<div class="sub">Leader</div>` + (bgs.length ? `<select data-inp="u-leader"><option value="">— not attached —</option>${bgs.map((x) => `<option value="${attr(x.uid)}" ${x.uid === e.leader ? 'selected' : ''}>${esc(entryLabel(list, x))}</option>`).join('')}</select>`
-      : `<div class="small muted">Can lead: ${u.leads.map((id) => esc(unitName(id))).join(', ')}. None in the list.</div>`);
+  if ((u.leads || []).length || (u.leadsKw || []).length) {
+    const bgs = Core.leaderTargets(D, list, e);
+    const cur = e.leader && !bgs.some((x) => x.uid === e.leader) ? list.units.find((x) => x.uid === e.leader) : null;
+    h += `<div class="sub">Leader</div>` + (bgs.length || cur ? `<select data-inp="u-leader"><option value="">— not attached —</option>${(cur ? [cur] : []).concat(bgs).map((x) => `<option value="${attr(x.uid)}" ${x.uid === e.leader ? 'selected' : ''}>${esc(entryLabel(list, x))}${x === cur ? ' (not allowed)' : ''}</option>`).join('')}</select>` : '')
+      + `<div class="small muted">Can lead: ${esc(leadsText(u))}.${bgs.length ? '' : ' None in the list.'}</div>`;
   }
   return {
     title: u.name, cls: 'sheet',
@@ -2266,6 +2459,13 @@ DLG.unit = (d) => {
     foot: `<button class="btn danger" data-act="u-remove">Remove</button><button class="btn" data-act="u-dup">Copy</button><button class="btn" data-act="u-sheet">Datasheet</button><span class="grow"></span><button class="btn gold" data-act="close-dlg">Done</button>`,
   };
 };
+/** "Rubric Marines, Tzaangor Enlightened and any IMPERIUM BATTLELINE INFANTRY unit" */
+function leadsText(u) {
+  const parts = (u.leads || []).map((id) => unitName(id));
+  const kw = (u.leadsKw || []).map((k) => `any ${k.join(' ').toUpperCase()} unit`);
+  return parts.join(', ') + (parts.length && kw.length ? ' and ' : '') + kw.join(' or ');
+}
+ACT['u-enh'] = (el) => editE((e) => { e.enh = el.dataset.v || null; });
 const editE = (fn) => { const e = entryOf(UI.dlg); if (!e) return; fn(e, D.u.get(e.unit), curList()); save(); render(); };
 ACT['u-size'] = (el) => editE((e, u) => Core.resizeEntry(u, e, +el.dataset.v));
 ACT['u-model'] = (el) => editE((e, u) => { e.models = Core.setModelCount(u, e.models, el.dataset.v, (e.models[el.dataset.v] || 0) + +el.dataset.d, e.size); });
@@ -2345,7 +2545,8 @@ DLG.sheet = (d) => {
     const cw = Core.unitWeapons(u, null).find((x) => x.w.name === ru.crafted.weapon && (!ru.crafted.type || x.w.type === ru.crafted.type));
     if (cw) { W = W.concat([{ w: cw.w, count: 0 }]); craftedMissing = !!e; }
   }
-  const A = Core.applyBuffs(u, W, ru ? ru.buffs : [], ru ? ru.crafted : null, caps);
+  const en = e ? Core.entryEnhancement(D, list, e) : null;
+  const A = Core.applyBuffs(u, W, ru ? ru.buffs : [], ru ? ru.crafted : null, caps, en ? en.effects : null);
   const cell = (v, ch) => `<td class="${ch ? 'chg' : ''}">${esc(v == null || v === '' ? '–' : v)}</td>`;
   let h = `<div class="row wrap"><span class="tag ${u.epic ? 'gold' : ''}">${esc(u.role)}</span>${u.epic && u.role !== 'Epic Hero' ? '<span class="tag gold">Epic Hero</span>' : ''}<span class="tag">${esc(D.f[u.fid].name)}</span>${u.baseSize ? `<span class="tag">${esc(u.baseSize)}</span>` : ''}${u.legends ? '<span class="tag">Legends</span>' : ''}</div>`;
   if (ru) h += `<div class="rucard"><b class="disp">“${esc(ru.name)}”</b> · ${esc(plural(ru.kills, 'kill'))}${ru.status === 'dead' ? ' · <span class="bad">dead</span>' : ''}${ru.buffs.length ? `<ul class="bufflist">${ru.buffs.map((b) => `<li><b>${esc(b.name)}</b> <span class="muted small">(${esc(b.table)} ${esc(b.roll)}${b.game ? ', ' + esc(b.game) : ''})</span><br><span class="small">${esc(b.text || '')}</span></li>`).join('')}</ul>` : ''}${ru.crafted && ru.crafted.weapon ? `<div class="small buffline">⚒ Dark Vaults: ${esc(ru.crafted.weapon)}, Overload ${esc(Core.craftCost(ru.crafted.mods, ru.crafted.type))} (highlighted below)</div>` : ''}${craftedMissing ? '<div class="small warnc">The crafted weapon is not in this unit\'s current wargear.</div>' : ''}${A.notes.length ? `<div class="small warnc">${esc(A.notes.join('; '))}</div>` : ''}</div>`;
@@ -2355,24 +2556,49 @@ DLG.sheet = (d) => {
     if (!ws.length) continue;
     h += `<div class="sub">${cls} weapons</div><div class="tbl"><table class="wpn"><thead><tr><th></th><th>Rng</th><th>A</th><th>${cls === 'Melee' ? 'WS' : 'BS'}</th><th>S</th><th>AP</th><th>D</th></tr></thead><tbody>${ws.map((x) => {
       const w = x.w; const sk = cls === 'Melee' ? 'WS' : 'BS';
-      return `<tr class="${x.crafted ? 'crafted' : ''}"><th>${esc(w.name)}${x.crafted ? ' ⚒' : ''}${e && x.count ? ` <small class="muted">×${esc(x.count)}</small>` : ''}</th>${cell(w.Range)}${cell(w.A, x.changed.A)}${cell(w[sk], x.changed[sk])}${cell(w.S, x.changed.S)}${cell(w.AP, x.changed.AP)}${cell(w.D, x.changed.D)}</tr>${w.Keywords && w.Keywords !== '-' ? `<tr class="kw ${x.crafted ? 'crafted' : ''}"><td colspan="7" class="${x.changed.Keywords ? 'chg' : ''}">${esc(w.Keywords)}</td></tr>` : ''}`;
+      return `<tr class="${x.crafted ? 'crafted' : ''} ${x.enh ? 'enhw' : ''}"><th>${esc(w.name)}${x.crafted ? ' ⚒' : ''}${x.enh ? ' ★' : ''}${e && x.count ? ` <small class="muted">×${esc(x.count)}</small>` : ''}</th>${cell(w.Range)}${cell(w.A, x.changed.A)}${cell(w[sk], x.changed[sk])}${cell(w.S, x.changed.S)}${cell(w.AP, x.changed.AP)}${cell(w.D, x.changed.D)}</tr>${w.Keywords && w.Keywords !== '-' ? `<tr class="kw ${x.crafted ? 'crafted' : ''}"><td colspan="7" class="${x.changed.Keywords ? 'chg' : ''}">${esc(w.Keywords)}</td></tr>` : ''}`;
     }).join('')}</tbody></table></div>`;
   }
   const extraRules = A.rules.length ? A.rules : [];
   h += `<div class="sub">Abilities</div><div class="tags">${(u.core || []).concat(extraRules).map((c) => `<span class="tag ${extraRules.includes(c) ? 'buff' : ''}">${esc(c)}</span>`).join('')}</div>`;
-  h += u.abilities.map((a) => `<div class="abil"><b class="disp">${esc(a.name)}</b><div class="small rtext">${a.text}</div></div>`).join('');
+  // an ability a detachment hands out (Shadow Legion's Gloam Rot...) is dimmed unless the list has that detachment
+  const dets = list ? Core.listDetachments(D, list).map((x) => x.name) : null;
+  h += u.abilities.map((a) => {
+    const off = a.det && !(dets && dets.includes(a.det));
+    return `<div class="abil${off ? ' detoff' : ''}"><b class="disp">${esc(a.name)}</b>${a.det ? ` <span class="tag">${esc(a.det)} only</span>` : ''}<div class="small rtext">${a.text}</div></div>`;
+  }).join('');
   h += A.abilities.map((a) => `<div class="abil buffab"><b class="disp">✦ ${esc(a.name)}</b><div class="small">${esc(a.text)}</div></div>`).join('');
+  if (en) h += `<div class="abil enhab"><b class="disp">★ Enhancement: ${esc(en.name)}</b> <span class="small muted">${esc(en.detachment)} · ${esc(en.pts)} pts</span><div class="small rtext">${en.text}</div>${(en.effects || []).length ? '<div class="small muted">Its changes are highlighted above.</div>' : ''}</div>`;
   // wargear abilities: only for the options the unit has (a datasheet opened from the unit list shows its defaults)
   const wab = [];
   for (const so of Core.selectedOptions(u, e || Core.newEntry(u))) if (so.op.ability && !wab.some((x) => x.name === so.op.name)) wab.push({ name: so.op.name, text: so.op.ability });
   if (wab.length) h += `<div class="sub">Wargear abilities${e ? '' : ' (default wargear)'}</div>` + wab.map((a) => `<div class="abil"><b class="disp">${esc(a.name)}</b><div class="small">${esc(a.text)}</div></div>`).join('');
   if (u.damaged) h += `<div class="abil dmg"><b class="disp">Damaged: ${esc(u.damaged.w)} wounds remaining</b><div class="small rtext">${u.damaged.text}</div></div>`;
-  if (u.leads && u.leads.length) h += `<div class="small"><b>Leader:</b> can lead ${u.leads.map((id) => esc(unitName(id))).join(', ')}</div>`;
+  if ((u.leads || []).length || (u.leadsKw || []).length) h += `<div class="small"><b>Leader:</b> can lead ${esc(leadsText(u))}</div>`;
   if (u.transport) h += `<div class="small"><b>Transport:</b> ${esc(u.transport)}</div>`;
+  h += stratSection(u, list && (e || d.add) ? list : null);
   h += `<div class="small muted"><b>Composition:</b> ${esc(u.composition || '')}</div><div class="small muted"><b>Keywords:</b> ${esc(u.keywords.join(', '))} · <b>Faction:</b> ${esc((u.factionKeywords || []).join(', '))}</div>`;
   if (/^https:\/\/wahapedia\.ru\//.test(u.link || '')) h += `<a class="btn small wl" href="${attr(u.link)}" target="_blank" rel="noopener">Wahapedia ↗</a>`;
   return { title: u.name, cls: 'sheet', body: h, foot: `${d.back ? '<button class="btn" data-act="dlg-back">Back</button>' : ''}<span class="grow"></span><button class="btn gold" data-act="close-dlg">Close</button>` };
 };
+
+/** Stratagem markup (shared with the detachment info dialog). */
+function stratHtml(s) {
+  return `<details class="strat"><summary><b class="disp">${esc(s.name)}</b> <span class="tag">${esc(s.cp)}CP</span> <span class="small muted">${esc(s.type || '')}</span></summary><div class="small rtext">${s.when ? `<p><b>When:</b> ${s.when}</p>` : ''}${s.target ? `<p><b>Target:</b> ${s.target}</p>` : ''}${s.effect ? `<p><b>Effect:</b> ${s.effect}</p>` : ''}${s.restrictions ? `<p><b>Restrictions:</b> ${s.restrictions}</p>` : ''}</div></details>`;
+}
+/** The stratagems this unit can be targeted with: the list's detachments (or, without a list, every detachment of its
+ *  faction) and the core stratagems. Collapsed by default. */
+function stratSection(u, list) {
+  const S0 = Core.stratagemsFor(D, list, u);
+  const n = S0.groups.reduce((a, g) => a + g.strats.length, 0) + S0.core.length;
+  if (!n) return '';
+  let h = `<details class="fold strats" data-dk="strats"><summary>${sect('Stratagems', `<span class="n">${n}</span>`)}</summary>`;
+  if (!list) h += '<div class="small muted">Not in a list: every detachment is shown. Open the unit from a list to see only that list\'s detachments.</div>';
+  for (const g of S0.groups) h += `<div class="rolehd">${esc(g.name)}</div>` + g.strats.map(stratHtml).join('');
+  if (list && !S0.groups.length) h += `<div class="small muted">No stratagem of ${list.detachments.length ? 'the chosen detachments' : 'a chosen detachment (none chosen)'} targets this unit.</div>`;
+  h += `<div class="rolehd">Core</div>` + S0.core.map(stratHtml).join('');
+  return h + '</details>';
+}
 
 // ------------------------------------------------------------------ roster
 function viewRoster(owner) {
@@ -2457,26 +2683,61 @@ function viewPlay(list) {
   list.units.forEach((e, i) => { if (e.destroyed) dead += each[i]; else if (e.onTable) onT += each[i]; else res += each[i]; });
   let h = `<div class="lhead"><div class="row"><button class="iconbtn" data-act="play-back" aria-label="Back">${ICON.back}</button><div class="grow"><h1 class="disp">${esc(list.name)}</h1><div class="small muted">Play mode · ${esc(GAME_NAME[list.game])}</div></div><span class="pts">${fmt(p.total + p.extra)}</span></div>
     <div class="meters"><div class="meter"><small>On table</small><b>${fmt(onT)}</b></div><div class="meter"><small>Reserve</small><b>${fmt(res)}</b></div><div class="meter"><small>Destroyed</small><b>${fmt(dead)}</b></div></div></div>`;
-  h += list.units.map((e, i) => {
-    const u = D.u.get(e.unit);
-    const rec = e.ru && findRU(e.ru);
-    const st = e.destroyed ? 'dead' : e.onTable ? 'table' : 'res';
-    return `<div class="card pcard ${st}" id="p-${attr(e.uid)}"><div class="row"><div class="grow"><b class="disp un">${esc(u ? u.name : e.unit)}${e.size > 1 ? ` <small>×${esc(e.size)}</small>` : ''}</b>${ruLine(rec, u, true)}</div><span class="pts">${esc(each[i])}</span></div>
-      ${rec && rec.ru.buffs.length ? `<div class="small buffline">✦ ${rec.ru.buffs.map((b) => esc(b.name)).join(' · ')}</div>` : ''}
-      <div class="row wrap">${seg('play-st', [['table', 'On table'], ['res', 'Reserve'], ['dead', 'Destroyed']], st, ` data-u="${attr(e.uid)}"`)}
-      <button class="btn small gold" data-act="play-kill" data-u="${attr(e.uid)}" ${e.destroyed ? 'disabled' : ''}>${ICON.skull} Destroyed an enemy</button>
-      <button class="btn small ghost" data-act="play-sheet" data-u="${attr(e.uid)}">Sheet</button></div></div>`;
-  }).join('');
+  // attached units together: each bodyguard with its leaders above it, in one frame
+  const idx = new Map(list.units.map((e, i) => [e, i]));
+  const done = new Set();
+  for (const e of list.units) {
+    if (done.has(e)) continue;
+    const bg = e.leader ? list.units.find((x) => x.uid === e.leader) : e;
+    const grp = bg ? Core.attachedGroup(list, bg) : [e];
+    if (grp.length > 1) {
+      grp.forEach((x) => done.add(x));
+      h += `<div class="pgroup"><div class="pglabel">Attached unit</div>${grp.map((x) => playCard(list, x, each[idx.get(x)])).join('')}</div>`;
+    } else { done.add(e); h += playCard(list, e, each[idx.get(e)]); }
+  }
   return h;
+}
+/** One play-mode card: the whole card opens the datasheet; status dropdown + kill button inside. */
+function playCard(list, e, pts) {
+  const u = D.u.get(e.unit);
+  const rec = e.ru && findRU(e.ru);
+  const st = e.destroyed ? 'dead' : e.onTable ? 'table' : 'res';
+  const uidA = attr(e.uid);
+  return `<div class="card pcard ${st}" id="p-${uidA}" data-act="play-sheet" data-u="${uidA}" role="button" tabindex="0" aria-label="${attr((u ? u.name : e.unit) + ' datasheet')}">
+    <div class="row"><div class="grow"><b class="disp un">${esc(u ? u.name : e.unit)}${e.size > 1 ? ` <small>×${esc(e.size)}</small>` : ''}</b>${ruLine(rec, u, true)}</div>${e.enh ? `<span class="tag gold">★ ${esc(e.enh)}</span>` : ''}<span class="pts">${esc(pts)}</span></div>
+    ${u ? defLine(list, e, rec) : ''}
+    ${rec && rec.ru.buffs.length ? `<div class="small buffline">✦ ${rec.ru.buffs.map((b) => esc(b.name)).join(' · ')}</div>` : ''}
+    <div class="row wrap pacts"><select class="pst" data-inp="play-st" data-u="${uidA}" aria-label="Status">${[['table', 'On table'], ['res', 'Reserve'], ['dead', 'Destroyed']].map(([v, l]) => `<option value="${v}" ${v === st ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <button class="btn small gold" data-act="play-kill" data-u="${uidA}" ${e.destroyed ? 'disabled' : ''}>${ICON.skull} Destroyed an enemy</button></div></div>`;
+}
+/** Movement + defensive profile: M 8" · T 7 · W 5 · 2+ 4++ 5* and tags such as -1D ranged, -1W if S>T. */
+function defLine(list, e, rec) {
+  const ru = rec && rec.ru;
+  const side = rec ? sideOfRU(rec.owner, ru) : Core.sideOfOwner(list.owner, e.faction) || 'T';
+  const d = Core.defence(D, list, e, ru, tablesFor(side).rules.caps);
+  const ps = d.profiles.filter((p, i) => i === 0 || ['M', 'T', 'W', 'Sv', 'inv'].some((k) => p[k] !== d.profiles[0][k]));
+  const c = (p, k, lab) => `<span class="dstat ${p.changed[k] ? 'chg' : ''}"><small>${lab}</small>${esc(p[k] || '–')}</span>`;
+  const chip = (p, x) => {
+    const chg = (x === p.Sv && p.changed.Sv) || (/^\d\+\+$/.test(x) && p.changed.inv);
+    return `<b class="${chg ? 'chg' : ''}">${esc(x)}</b>`;
+  };
+  const rows = ps.map((p) => `<div class="defl">${ps.length > 1 ? `<span class="dname">${esc(p.name)}</span>` : ''}${c(p, 'M', 'M')}${c(p, 'T', 'T')}${c(p, 'W', 'W')}<span class="saves">${Core.saveChips(d, p).map((x) => chip(p, x)).join('')}</span></div>`).join('');
+  const tags = d.tags.length ? `<div class="deftags">${d.tags.map((t) => `<span class="tag def" title="${attr(t.src || '')}">${esc(t.t)}</span>`).join('')}</div>` : '';
+  return rows + tags;
 }
 ACT['play-back'] = () => { UI.army.view = 'list'; save(); render(); };
 ACT['play-sheet'] = (el) => { const e = curList().units.find((x) => x.uid === el.dataset.u); if (e) openDlg('sheet', { unit: e.unit, uid: e.uid, ru: e.ru }); };
-ACT['play-st'] = (el) => {
-  const l = curList(); const e = l.units.find((x) => x.uid === el.dataset.u); const v = el.dataset.v;
+/** Status dropdown. On table <-> reserve moves the whole attached unit (except members already destroyed). */
+function setPlayStatus(uidv, v) {
+  const l = curList(); const e = l && l.units.find((x) => x.uid === uidv);
+  if (!e) return;
   if (v === 'dead') markDestroyed(l, e, true);
-  else { if (e.destroyed) markDestroyed(l, e, false); e.onTable = v === 'table'; }
+  else {
+    if (e.destroyed) markDestroyed(l, e, false);
+    for (const x of Core.attachedGroup(l, e)) if (x === e || !x.destroyed) x.onTable = v === 'table';
+  }
   save(); render();
-};
+}
 function ensureRU(list, e) {
   let rec = e.ru && findRU(e.ru);
   if (rec) return rec.ru;
@@ -2620,7 +2881,7 @@ function mainKey() {
   return 'story';
 }
 function topBar() {
-  return `<header class="top"><div class="brand"><span class="sig">${SIGIL}</span><span><b>The Second Burning</b><small>of Prospero</small></span></div>
+  return `<header class="top"><div class="brand"><span class="sig">${SIGIL}</span><span><b>The Second Burning</b><small>of Prospero <i class="ver">v${esc(APP_VERSION)}</i></small></span></div>
     <button class="iconbtn" data-act="menu" aria-label="Menu">${ICON.menu}</button></header>`;
 }
 const SIGIL = '<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="29" fill="none" stroke="currentColor" stroke-width="2.5" opacity=".5"/><path d="M32 6v52" stroke="#c9a227" stroke-width="3"/><path d="M32 6l-4 8h8z" fill="#c9a227"/><path d="M17 32c4-7 9-10 15-10s11 3 15 10c-4 7-9 10-15 10s-11-3-15-10z" fill="none" stroke="#3d8fd6" stroke-width="3"/><circle cx="32" cy="32" r="4.5" fill="#3d8fd6"/></svg>';
@@ -2675,6 +2936,9 @@ document.addEventListener('click', (ev) => {
   }
   const el = ev.target.closest('[data-act]');
   if (!el || el.disabled) return;
+  // a form control inside a clickable card (play mode's status dropdown) works on its own
+  const ctl = ev.target.closest('select, input, textarea, label');
+  if (ctl && ctl !== el && el.contains(ctl)) return;
   const act = el.dataset.act;
   if (act === 'ov-bg') { if (ev.target === el) closeDlg(); return; }
   const fn = ACT[act];
@@ -2693,11 +2957,20 @@ function onInput(ev, isChange) {
 }
 document.addEventListener('input', (ev) => onInput(ev, false));
 document.addEventListener('change', (ev) => onInput(ev, true));
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && UI.dlg) closeDlg(); });
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && UI.dlg) closeDlg();
+  // a div with role=button (play-mode card) answers Enter / Space like a button
+  const t = ev.target;
+  if ((ev.key === 'Enter' || ev.key === ' ') && t && t.getAttribute && t.getAttribute('role') === 'button' && t.dataset && t.dataset.act && ACT[t.dataset.act]) {
+    ev.preventDefault();
+    ACT[t.dataset.act](t, ev);
+  }
+});
 window.addEventListener('beforeunload', () => S && save(true));
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && S) save(true); });
 
 INP.note = (el, v) => { S.campaign.notes[el.dataset.g] = v; save(); };
+INP['play-st'] = (el, v, ch) => { if (ch) setPlayStatus(el.dataset.u, v); };
 INP['buff-ru'] = (el, v, ch) => { if (ch) { buffSetRU(el.dataset.k, v); render(); } };
 INP['lot-list'] = (el, v, ch) => { if (ch) { T.lot.list = v; T.lot.sel = {}; T.lot.res = null; render(); } };
 INP['lot-sel'] = (el, v) => { T.lot.sel[el.dataset.u] = v; };
@@ -2718,7 +2991,6 @@ INP['list-f'] = (el, v, ch) => {
   if (ch) render();
 };
 INP['army-q'] = (el, v) => { UI.army.q = v; render(); };
-INP['u-enh'] = (el, v, ch) => { if (ch) editE((e) => { e.enh = v || null; }); };
 INP['u-leader'] = (el, v, ch) => { if (ch) editE((e) => { e.leader = v || null; }); };
 INP['ru-link'] = (el, v, ch) => { if (ch) editE((e) => { e.ru = v || null; }); };
 INP['cr-weapon'] = (el, v, ch) => { if (!ch) return; const i = v.lastIndexOf('|'); UI.dlg.c.weapon = i > 0 ? v.slice(0, i) : ''; UI.dlg.c.type = i > 0 ? v.slice(i + 1) : ''; render(); };
@@ -2849,7 +3121,7 @@ DLG.about = () => ({
     <li>Points, units, wargear, detachments and stratagems: the <a href="https://github.com/IRONBUILT-LLC/ironbuilt-data" target="_blank" rel="noopener">Iron Built</a> community dataset (BSData-derived).</li>
     <li>Detachment points, leaders, Legends status, army rules and datasheet links: <a href="https://wahapedia.ru/wh40k11ed/" target="_blank" rel="noopener">Wahapedia</a> (11th edition).</li>
     <li>Twist cards: the Warhammer 40,000 Mission Deck 2026–27.</li></ul>
-    <p class="small muted">Data: ${esc(D.index.version)}<br>App build: ${esc(BUILD)}</p>
+    <p class="small muted">Version ${esc(APP_VERSION)}<br>Data: ${esc(D.index.version)}<br>App build: ${esc(BUILD)}</p>
     <p class="small muted">Unofficial and non-commercial. Warhammer 40,000, Adeptus Custodes, Thousand Sons and all associated names are trademarks of Games Workshop Ltd. Artwork belongs to its creators (see Art credits).</p></div>`,
   foot: '<button class="btn gold" data-act="close-dlg">Close</button>',
 });

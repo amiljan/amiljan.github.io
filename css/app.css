@@ -428,3 +428,36 @@ details.fold>summary,details.rule>summary{min-height:44px}
   .mapbox svg{max-height:85vh}
   .dlg{max-width:900px}
 }
+
+/* v1.1: version tag, enhancement cards, play-mode defence line + attached groups, manual die pick */
+.brand .ver{font-style:normal;font-family:var(--display);letter-spacing:.08em;color:var(--muted);margin-left:4px;font-size:.85em}
+.enhs{gap:6px}
+.enhopt{align-items:flex-start}
+.enhopt>.grow{display:flex;flex-direction:column;gap:3px;min-width:0}
+.enhopt .row{gap:6px;align-items:center}
+.enhopt.bad{border-color:color-mix(in srgb,var(--bad) 60%,transparent)}
+.abil.enhab{border-left-color:var(--gold)}
+table.wpn tr.enhw th,table.wpn tr.enhw td{color:var(--gold2)}
+.pgroup{border-left:3px solid var(--gold);padding-left:8px;margin:4px 0 12px;border-radius:4px}
+.pgroup .pcard{margin-bottom:6px}
+.pglabel{font-family:var(--display);letter-spacing:.14em;text-transform:uppercase;font-size:11px;color:var(--gold);margin:0 0 4px}
+.pcard[role=button]{cursor:pointer}
+.pcard[role=button]:focus-visible{outline:2px solid var(--gold);outline-offset:1px}
+.pcard .pacts{margin-top:8px;gap:8px;align-items:center}
+.pcard select.pst{width:auto;min-width:9.5em;flex:none;padding:6px 10px;min-height:40px;font-family:var(--display);font-weight:600;letter-spacing:.05em;text-transform:uppercase;font-size:14px}
+.pcard.table select.pst{border-color:color-mix(in srgb,var(--ok) 60%,transparent)}
+.pcard.res select.pst{border-color:color-mix(in srgb,var(--blue2) 60%,transparent)}
+.pcard.dead select.pst{border-color:color-mix(in srgb,var(--bad) 60%,transparent)}
+.defl{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-top:6px;font-family:var(--display);font-size:17px}
+.defl .dname{flex-basis:100%;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.dstat small{font-size:11px;color:var(--muted);margin-right:3px;letter-spacing:.06em}
+.dstat.chg,.saves b.chg{color:var(--chg)}
+.saves{display:inline-flex;gap:8px;flex-wrap:wrap}
+.saves b{font-weight:700;color:var(--ink)}
+.deftags{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.tag.def{border-color:color-mix(in srgb,var(--gold) 45%,transparent);color:var(--ink2)}
+.dicepick{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:6px 0 10px}
+.dpick{display:grid;place-items:center;padding:6px 0;border:1px solid var(--line2);border-radius:10px;background:var(--panel2)}
+.dpick .die{width:40px;height:40px;font-size:22px}
+.strats summary .sect{margin:14px 0 6px}
+.abil.detoff{opacity:.5}
