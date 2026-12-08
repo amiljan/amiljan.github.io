@@ -1,6 +1,6 @@
 /* The Second Burning: service worker. Cache-first app shell + data, versioned by build.py.
    It only answers for its own scope: the site root may hold other apps, which it leaves alone. */
-const VERSION = '4bffb8d5bdf8';
+const VERSION = '975760465baf';
 const CACHE = 'tsb-' + VERSION;
 const FILES = ["./", "app.js", "art/adeptus-custodes-shield-captain-art.jpg", "art/adeptus-custodes-terminator-art.jpg", "art/blood-angels-battle-art.jpg", "art/blood-angels-codex-cover-art.jpg", "art/burning-of-prospero-neil-roberts.jpg", "art/magnus-the-red-thousand-sons.jpg", "art/prospero-tizca-silver-spires.jpg", "art/rubric-marine-art.jpg", "art/thousand-sons-sorcerer-on-disc.jpg", "art/thousand-sons-vs-space-marines-battle.jpg", "art/thousand-sons-xv-legion-pyramids.jpg", "art/tizca-in-flames-jen-page.jpg", "art/tzeentch-daemons-warp-art.jpg", "art/warp-pillars-of-creation-hubble.jpg", "content.json", "css/app.css", "data/AC.json", "data/AoI.json", "data/BA.json", "data/CD.json", "data/CSM.json", "data/QI.json", "data/QT.json", "data/TS.json", "data/index.json", "data/overrides.json", "fonts/Barlow-400.woff2", "fonts/Barlow-500.woff2", "fonts/Barlow-600.woff2", "fonts/BarlowCondensed-500.woff2", "fonts/BarlowCondensed-600.woff2", "fonts/BarlowCondensed-700.woff2", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png", "icons/icon.svg", "index.html", "manifest.json"];
 const SCOPE = self.registration.scope;                       // e.g. https://host/ (always ends with /)

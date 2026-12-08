@@ -1017,7 +1017,7 @@
 'use strict';
 const STORE = 'tsb.v1';
 const UI_STORE = 'tsb.ui';
-const BUILD = '4bffb8d5bdf8';
+const BUILD = '975760465baf';
 const $app = document.getElementById('app');
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
